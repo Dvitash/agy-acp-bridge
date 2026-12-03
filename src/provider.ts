@@ -5,11 +5,13 @@
  * Authentication reuses omp's staged agy credential directory.
  */
 import * as path from "node:path";
+import { logger } from "@oh-my-pi/pi-utils";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import {
 	AssistantMessageEventStream,
 	type Context,
 	type Model,
+	type ProviderSessionState,
 	type StreamFunction,
 	type StreamOptions,
 } from "@oh-my-pi/pi-ai";
@@ -37,6 +39,66 @@ interface RetainedHost {
 
 const implicitSessions = new Map<string, RetainedHost>();
 const IDLE_MS = 5 * 60_000;
+const SESSIONS_KEY = "antigravity-acp";
+
+interface SessionHost {
+	host: AgyHost;
+	sessionId: string;
+	idle?: NodeJS.Timeout;
+}
+
+/**
+ * The agy hosts of one omp session, one per account and request session id. omp gives side
+ * requests (recaps, composer predictions, /btw) their own session id and releases it after the
+ * reply; advisors and speculative compaction never release theirs. Every host owns an agy
+ * process, so a released host is disposed and an idle one stops its process.
+ */
+class AgyHosts implements ProviderSessionState {
+	readonly #hosts = new Map<string, SessionHost>();
+
+	async step(
+		account: string,
+		sessionId: string,
+		directory: string,
+		run: (host: AgyHost) => Promise<void>,
+	): Promise<void> {
+		const key = `${account}:${sessionId}`;
+		const retained = this.#hosts.get(key);
+		clearTimeout(retained?.idle);
+		const entry = retained ?? { host: new AgyHost(directory), sessionId };
+		this.#hosts.set(key, entry);
+		try {
+			await run(entry.host);
+		} finally {
+			// A release or close during the step already stopped this host.
+			if (this.#hosts.get(key) === entry) {
+				clearTimeout(entry.idle);
+				entry.idle = setTimeout(() => entry.host.suspend(), IDLE_MS);
+				entry.idle.unref();
+			}
+		}
+	}
+
+	releaseSession(sessionId: string): void {
+		for (const [key, entry] of this.#hosts) {
+			if (entry.sessionId !== sessionId) continue;
+			clearTimeout(entry.idle);
+			this.#hosts.delete(key);
+			// Nothing resumes a released conversation, so its agy store goes with the process.
+			entry.host.dispose().catch(error => {
+				logger.debug("Antigravity CLI released session cleanup failed", { error: String(error) });
+			});
+		}
+	}
+
+	close(): void {
+		for (const entry of this.#hosts.values()) {
+			clearTimeout(entry.idle);
+			entry.host.close();
+		}
+		this.#hosts.clear();
+	}
+}
 
 /** Streams one assistant step while retaining agy's unfinished turn across tool results. */
 export const streamAntigravityCli: StreamFunction<"antigravity-acp"> = (
@@ -77,12 +139,12 @@ async function runStep(
 		credentialVersion: agyCredentialVersion(options.apiKey),
 	};
 	const sessions = options.providerSessionState;
-	const key = `antigravity-acp:${account}:${options.sessionId ?? "default"}`;
+	const sessionId = options.sessionId ?? "default";
 	if (sessions) {
-		const existing = sessions.get(key);
-		const host = existing instanceof AgyHost ? existing : new AgyHost(directory);
-		if (host !== existing) sessions.set(key, host);
-		await host.step(model, context, stepOptions, writer);
+		const existing = sessions.get(SESSIONS_KEY);
+		const hosts = existing instanceof AgyHosts ? existing : new AgyHosts();
+		if (hosts !== existing) sessions.set(SESSIONS_KEY, hosts);
+		await hosts.step(account, sessionId, directory, host => host.step(model, context, stepOptions, writer));
 		return;
 	}
 
@@ -91,7 +153,7 @@ async function runStep(
 	// step identifies the parked turn. This never requires a caller-visible key.
 	const latest = context.messages.findLast(message => message.role === "assistant");
 	const payload = latest?.role === "assistant" ? latest.providerPayload : undefined;
-	let implicitKey = options.sessionId ? key : undefined;
+	let implicitKey = options.sessionId ? `antigravity-acp:${account}:${sessionId}` : undefined;
 	if (!implicitKey && payload?.type === "antigravityCli") {
 		for (const [candidate, entry] of implicitSessions) {
 			if (entry.account === account && entry.host.conversationId === payload.conversationId) {

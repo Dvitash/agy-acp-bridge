@@ -22,7 +22,6 @@ import {
 	type Message,
 	type Model,
 	normalizeSchemaForMCP,
-	type ProviderSessionState,
 	type Tool,
 	type ToolResultMessage,
 	toolWireSchema,
@@ -185,7 +184,7 @@ interface Turn {
 }
 
 /** Owns one ACP process and its live ledger; callers must retain it between tool steps. */
-export class AgyHost implements ProviderSessionState {
+export class AgyHost {
 	readonly #geminiDir: string;
 	readonly #options: Required<AgyHostOptions>;
 	readonly #ownedConversations = new Set<string>();
@@ -405,6 +404,13 @@ export class AgyHost implements ProviderSessionState {
 	close(): void {
 		this.#fail(new Error("Antigravity CLI session closed"));
 		this.#conversation = undefined;
+	}
+
+	/** Stop an idle agy process but keep its conversation, which the next step reloads; a parked turn is dropped. */
+	suspend(): void {
+		if (this.#step) return;
+		if (this.#turn || this.#pending) this.close();
+		else this.#stopProcess();
 	}
 
 	/** Stop first, await process exit, then remove only conversations this host created (never fork sources). */
