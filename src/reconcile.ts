@@ -95,28 +95,29 @@ export function transcriptDigest(messages: readonly Message[]): string {
 /**
  * Replay earlier turns as labelled text and image blocks, then send trailing input directly.
  * agy keeps only the first {@link AGY_PROMPT_BYTES} of a prompt and silently drops the rest,
- * so the trailing input and the optional first-message `reminder` are always kept whole.
- * The leading input run (the original request, or a compaction summary that replaced it)
- * is kept next, then the newest history; the messages between them are dropped to fit.
- * Oversized text parts are cut in the middle.
+ * so the trailing input is always kept whole and the optional first-message `reminder` is cut
+ * in the middle when it would not fit beside it. The leading input run (the original request,
+ * or a compaction summary that replaced it) is kept next, then the newest history; the
+ * messages between them are dropped to fit. Oversized text parts are cut in the middle.
  */
 export function replayPrompt(replay: readonly Message[], reminder?: string): ContentBlock[] {
 	let split = replay.length;
 	while (split > 0 && isInputMessage(replay[split - 1]!)) split--;
-	const head: ContentBlock[] = reminder
-		? [{ type: "text", text: `<system-reminder>\n${reminder}\n</system-reminder>` }]
-		: [];
 	const input = replay.slice(split).flatMap(message => (isInputMessage(message) ? inputBlocks(message) : []));
-	if (split === 0) return [...head, ...input];
 	const open: ContentBlock = { type: "text", text: prompt.render(transcriptTemplate, {}) };
 	const close: ContentBlock = { type: "text", text: "</conversation-checkpoint>" };
-	let budget =
-		AGY_PROMPT_BYTES -
-		PROMPT_RESERVE_BYTES -
-		blockBytes(head) -
-		blockBytes(input) -
-		blockBytes([open, close]) -
-		OMISSION_NOTE_BYTES;
+	const frame = split === 0 ? 0 : blockBytes([open, close]) + OMISSION_NOTE_BYTES;
+	const room = AGY_PROMPT_BYTES - PROMPT_RESERVE_BYTES - blockBytes(input) - frame;
+	const head: ContentBlock[] = reminder
+		? [
+				{
+					type: "text",
+					text: `${REMINDER_OPEN}${clip(reminder, room - REMINDER_TAG_BYTES)}${REMINDER_CLOSE}`,
+				},
+			]
+		: [];
+	if (split === 0) return [...head, ...input];
+	let budget = room - blockBytes(head);
 	const pinned: ContentBlock[][] = [];
 	for (let index = 0; index < split && isInputMessage(replay[index]!); index++) {
 		const blocks = historyBlocks(replay[index]!);
@@ -156,6 +157,9 @@ const OMISSION_NOTE_BYTES = 160;
 const MAX_REPLAYED_PART_BYTES = 16_384;
 // Images travel as separate parts; this approximates their effect on the text budget.
 const IMAGE_BLOCK_BYTES = 1_024;
+const REMINDER_OPEN = "<system-reminder>\n";
+const REMINDER_CLOSE = "\n</system-reminder>";
+const REMINDER_TAG_BYTES = Buffer.byteLength(REMINDER_OPEN + REMINDER_CLOSE);
 
 function historyBlocks(message: Message): ContentBlock[] {
 	const tag = message.role === "toolResult" ? "tool_result" : message.role;
@@ -189,11 +193,11 @@ function historyBlocks(message: Message): ContentBlock[] {
 	return blocks;
 }
 
-/** Keep the start and end of an oversized replayed text, marking the cut. */
-function clip(text: string): string {
+/** Keep the start and end of a text over `limit` UTF-8 bytes, marking the cut. */
+function clip(text: string, limit = MAX_REPLAYED_PART_BYTES): string {
 	const bytes = Buffer.from(text);
-	if (bytes.length <= MAX_REPLAYED_PART_BYTES) return text;
-	const keep = Math.floor((MAX_REPLAYED_PART_BYTES - 64) / 2);
+	if (bytes.length <= limit) return text;
+	const keep = Math.max(0, Math.floor((limit - 64) / 2));
 	const start = bytes
 		.subarray(0, keep)
 		.toString()
