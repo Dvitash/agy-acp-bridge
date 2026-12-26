@@ -12,6 +12,7 @@ import type {
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
 import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" };
+import resumeTurnTemplate from "./resume-turn.md" with { type: "text" };
 import toolResultImagesTemplate from "./tool-result-images.md" with { type: "text" };
 import transcriptTemplate from "./transcript.md" with { type: "text" };
 
@@ -94,20 +95,25 @@ export function transcriptDigest(messages: readonly Message[]): string {
 
 /**
  * Replay earlier turns as labelled text and image blocks, then send trailing input directly.
- * agy keeps only the first {@link AGY_PROMPT_BYTES} of a prompt and silently drops the rest,
- * so the trailing input is always kept whole and the optional first-message `reminder` is cut
- * in the middle when it would not fit beside it. The leading input run (the original request,
- * or a compaction summary that replaced it) is kept next, then the newest history; the
- * messages between them are dropped to fit. Oversized text parts are cut in the middle.
+ * A replay without trailing input was rebuilt mid-turn (e.g. by compaction), so it asks agy
+ * to resume that turn. agy keeps only the first {@link AGY_PROMPT_BYTES} of a prompt and
+ * silently drops the rest, so the trailing input (or resume instruction) is always kept whole
+ * and the optional first-message `reminder` is cut in the middle when it would not fit beside
+ * it. The leading input run (the original request, or a compaction summary that replaced it)
+ * is kept next, then the newest history; the messages between them are dropped to fit.
+ * Oversized text parts are cut in the middle.
  */
 export function replayPrompt(replay: readonly Message[], reminder?: string): ContentBlock[] {
 	let split = replay.length;
 	while (split > 0 && isInputMessage(replay[split - 1]!)) split--;
-	const input = replay.slice(split).flatMap(message => (isInputMessage(message) ? inputBlocks(message) : []));
+	const tail: ContentBlock[] =
+		split === replay.length && split > 0
+			? [{ type: "text", text: prompt.render(resumeTurnTemplate, {}) }]
+			: replay.slice(split).flatMap(message => (isInputMessage(message) ? inputBlocks(message) : []));
 	const open: ContentBlock = { type: "text", text: prompt.render(transcriptTemplate, {}) };
 	const close: ContentBlock = { type: "text", text: "</conversation-checkpoint>" };
 	const frame = split === 0 ? 0 : blockBytes([open, close]) + OMISSION_NOTE_BYTES;
-	const room = AGY_PROMPT_BYTES - PROMPT_RESERVE_BYTES - blockBytes(input) - frame;
+	const room = AGY_PROMPT_BYTES - PROMPT_RESERVE_BYTES - blockBytes(tail) - frame;
 	const head: ContentBlock[] = reminder
 		? [
 				{
@@ -116,7 +122,7 @@ export function replayPrompt(replay: readonly Message[], reminder?: string): Con
 				},
 			]
 		: [];
-	if (split === 0) return [...head, ...input];
+	if (split === 0) return [...head, ...tail];
 	let budget = room - blockBytes(head);
 	const pinned: ContentBlock[][] = [];
 	for (let index = 0; index < split && isInputMessage(replay[index]!); index++) {
@@ -145,7 +151,7 @@ export function replayPrompt(replay: readonly Message[], reminder?: string): Con
 					},
 				]
 			: [];
-	return [...head, open, ...pinned.flat(), ...note, ...kept.flat(), close, ...input];
+	return [...head, open, ...pinned.flat(), ...note, ...kept.flat(), close, ...tail];
 }
 
 /** agy truncates one prompt's text at this many UTF-8 bytes, keeping the start. */
